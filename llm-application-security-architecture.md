@@ -9,69 +9,94 @@ The core rule is simple:
 ## Architecture
 
 ```mermaid
-flowchart TD
-    USER["User / client"]
-    DOCS["Retrieved data<br/>RAG · web · files"]
-    LLM["LLM / agent"]
-    RUNTIME["Tool runtime"]
-    SINK["User or downstream system"]
-
-    subgraph SENTINEL["llm-sentinel · Guard, running in-process inside your app"]
+flowchart LR
+    subgraph UNTRUSTED["⚠️ UNTRUSTED"]
         direction TB
-        IN["<b>Gate 1 · check_input()</b><br/>validate → normalize → rules<br/>→ injection classifier → policy + PII"]
-        CTX["<b>Gate 2 · check_context()</b><br/>scan documents and tool results<br/>→ fence with wrap_untrusted()"]
-        TOOL["<b>Gate 3 · check_tool_call()</b><br/>allowlist → authorization → typed args<br/>→ path / URL / SQL / shell → confirmation"]
-        OUT["<b>Gate 4 · check_output()</b><br/>normalize → leakage, secrets, canary<br/>→ output policy → PII → content safety"]
-        SHARED["Shared by every check: rule packs · policies/*.yaml<br/>· pinned classifiers · audit log with hashes, not content"]
+        USER(["👤 User prompt"])
+        DOCS(["📄 RAG · web · files"])
     end
 
-    USER -->|prompt| IN
-    IN -->|allow| LLM
-    DOCS --> CTX
-    CTX -->|fenced context| LLM
-    LLM -->|proposed tool call| TOOL
-    TOOL -->|allow| RUNTIME
-    RUNTIME -->|result| CTX
-    LLM -->|response| OUT
-    OUT -->|allow, redacted| SINK
+    subgraph INBOUND["🛡️ llm-sentinel · INBOUND"]
+        direction TB
+        G1["<b>① INPUT GATE</b><br/>check_input()<br/>Injection · PII · abuse limits"]
+        G2["<b>② CONTEXT GATE</b><br/>check_context()<br/>Indirect injection · poisoning"]
+    end
 
-    DECIDE["Each check returns <b>allow · review · block</b><br/>block → PromptBlocked / ContextBlocked / ToolBlocked / OutputBlocked<br/>review → your app holds for a human · errors fail closed to review"]
-    SENTINEL -.-> DECIDE
+    LLM(("🧠 <b>LLM</b><br/>agent"))
 
-    classDef guard fill:#e8f1ff,stroke:#3569a8,color:#111;
-    classDef outside fill:#e9f7ef,stroke:#2f855a,color:#111;
-    classDef action fill:#fff3cd,stroke:#b58105,color:#111;
-    classDef note fill:#f6f6f6,stroke:#888,color:#111,stroke-dasharray:4 3;
-    class IN,CTX,TOOL,OUT,SHARED guard;
-    class USER,DOCS,LLM,SINK outside;
-    class RUNTIME action;
-    class DECIDE note;
-    style SENTINEL fill:#f3f8ff,stroke:#3569a8,stroke-width:2px,color:#111;
+    subgraph OUTBOUND["🛡️ llm-sentinel · OUTBOUND"]
+        direction TB
+        G3["<b>③ ACTION GATE</b><br/>check_tool_call()<br/>Deny-by-default tool use<br/><i>LLM06</i>"]
+        G4["<b>④ OUTPUT GATE</b><br/>check_output()<br/>Leaks · secrets · unsafe output"]
+    end
+
+    subgraph EFFECTS["✅ TRUSTED EFFECTS"]
+        direction TB
+        TOOLS["⚙️ Tool runtime"]
+        SINK["👥 Users & systems"]
+    end
+
+    USER ==>|prompt| G1
+    DOCS ==>|documents| G2
+    G1 ==>|clean prompt| LLM
+    G2 ==>|fenced context| LLM
+    LLM ==>|tool call| G3
+    LLM ==>|response| G4
+    G3 ==>|approved action| TOOLS
+    G4 ==>|safe, redacted| SINK
+    TOOLS -.->|results re-enter| G2
+
+    classDef untrusted fill:#fdecea,stroke:#c0392b,stroke-width:2px,color:#5a1a14;
+    classDef gate fill:#0b3d91,stroke:#ffb703,stroke-width:3px,color:#ffffff;
+    classDef model fill:#212529,stroke:#adb5bd,stroke-width:2px,color:#ffffff;
+    classDef trusted fill:#e6f4ea,stroke:#2f855a,stroke-width:2px,color:#123d22;
+    class USER,DOCS untrusted;
+    class G1,G2,G3,G4 gate;
+    class LLM model;
+    class TOOLS,SINK trusted;
+
+    style UNTRUSTED fill:#fff8f7,stroke:#c0392b,stroke-width:2px,stroke-dasharray:6 4,color:#c0392b;
+    style INBOUND fill:#e8eefc,stroke:#0b3d91,stroke-width:3px,color:#0b3d91;
+    style OUTBOUND fill:#e8eefc,stroke:#0b3d91,stroke-width:3px,color:#0b3d91;
+    style EFFECTS fill:#f4fbf6,stroke:#2f855a,stroke-width:2px,stroke-dasharray:6 4,color:#2f855a;
+
+    linkStyle 0,1 stroke:#c0392b,stroke-width:3px;
+    linkStyle 2,3,4,5 stroke:#0b3d91,stroke-width:3px;
+    linkStyle 6,7 stroke:#2f855a,stroke-width:3px;
+    linkStyle 8 stroke:#6c757d,stroke-width:2px;
 ```
 
-Everything inside the blue box is llm-sentinel. It is an in-process SDK, not a proxy: your application calls these four `Guard` methods at each boundary and acts on the verdict. The LLM, retrieval, and tool runtime stay outside it.
+**How to read it:**
+
+- **Nothing reaches the model or the world unchecked.** Every path from an untrusted source to the LLM, and from the LLM to a real effect, crosses a llm-sentinel gate.
+- **Every gate gives the same answer:** `allow`, `review`, or `block`. Your application acts on it. A gate that can't run returns `review`, never `allow`.
+- **It's a library, not a proxy.** llm-sentinel runs inside your app's process and shares one set of rule packs, `policies/*.yaml`, pinned classifiers, and an audit log that stores hashes, not content.
 
 ## Inside each gate
 
 Each gate is a short pipeline. Content passes through every numbered stage in order, and any stage can stop it. Every gate ends in the same three verdicts.
 
+**Legend:** navy stages are deterministic code and rules. Purple stages marked 🤖 run a local ML model (see [MODELS.md](MODELS.md)). If a model can't load, its stage returns `review`, never `allow`.
+
 ### Gate 1 · `check_input()`: user prompt → LLM
 
 ```mermaid
 flowchart LR
-    SRC(["User prompt"]) --> S1["1 · Validate<br/>size, type, rate limit"] --> S2["2 · Normalize<br/>Unicode, invisible chars"] --> S3["3 · Injection rules<br/>overrides, fake delimiters"] --> S4["4 · Injection classifier<br/>chunked scoring"] --> S5["5 · Policy & PII<br/>roles, topics, redaction"]
+    SRC(["User prompt"]) --> S1["1 · Validate<br/>size, type, rate limit"] --> S2["2 · Normalize<br/>Unicode, invisible chars"] --> S3["3 · Injection rules<br/>overrides, fake delimiters"] --> S4["🤖 4 · Injection classifier<br/><i>Llama Prompt Guard 2 · 86M</i><br/>chunked scoring"] --> S5["🤖 5 · Policy & PII<br/><i>piiranha + BERT-NER</i><br/>roles, topics, redaction"]
     S5 --> A{{"✓ ALLOW"}} --> DA["Send to LLM"]
     S5 --> R{{"⏸ REVIEW"}} --> DR["Hold for a human"]
     S5 --> B{{"✕ BLOCK"}} --> DB["Raise PromptBlocked"]
 
     classDef src fill:#e9f7ef,stroke:#2f855a,color:#111;
     classDef stage fill:#1f3556,stroke:#1f3556,color:#fff;
+    classDef ml fill:#5b2a86,stroke:#ffb703,stroke-width:3px,color:#fff;
     classDef allow fill:#d4edda,stroke:#2f855a,color:#111;
     classDef review fill:#fff3cd,stroke:#b58105,color:#111;
     classDef block fill:#f8d7da,stroke:#b02a37,color:#111;
     classDef dest fill:#1f3556,stroke:#1f3556,color:#fff;
     class SRC src;
-    class S1,S2,S3,S4,S5 stage;
+    class S1,S2,S3 stage;
+    class S4,S5 ml;
     class A allow;
     class R review;
     class B block;
@@ -82,19 +107,21 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    SRC(["Document or tool result"]) --> S1["1 · Hidden-content scan<br/>tag chars, CSS-hidden text"] --> S2["2 · Normalize"] --> S3["3 · Context rules<br/>text aimed at the AI, exfiltration"] --> S4["4 · Injection classifier<br/>long-content chunks"]
+    SRC(["Document or tool result"]) --> S1["1 · Hidden-content scan<br/>tag chars, CSS-hidden text"] --> S2["2 · Normalize"] --> S3["3 · Context rules<br/>text aimed at the AI, exfiltration"] --> S4["🤖 4 · Injection classifier<br/><i>Llama Prompt Guard 2 · 86M</i><br/>long-content chunks"]
     S4 --> A{{"✓ ALLOW"}} --> DA["Fence with wrap_untrusted()<br/>then send to LLM"]
     S4 --> R{{"⏸ REVIEW"}} --> DR["Quarantine"]
     S4 --> B{{"✕ BLOCK"}} --> DB["Drop content<br/>raise ContextBlocked"]
 
     classDef src fill:#e9f7ef,stroke:#2f855a,color:#111;
     classDef stage fill:#1f3556,stroke:#1f3556,color:#fff;
+    classDef ml fill:#5b2a86,stroke:#ffb703,stroke-width:3px,color:#fff;
     classDef allow fill:#d4edda,stroke:#2f855a,color:#111;
     classDef review fill:#fff3cd,stroke:#b58105,color:#111;
     classDef block fill:#f8d7da,stroke:#b02a37,color:#111;
     classDef dest fill:#1f3556,stroke:#1f3556,color:#fff;
     class SRC src;
-    class S1,S2,S3,S4 stage;
+    class S1,S2,S3 stage;
+    class S4 ml;
     class A allow;
     class R review;
     class B block;
@@ -102,6 +129,8 @@ flowchart LR
 ```
 
 ### Gate 3 · `check_tool_call()`: proposed action → tool runtime
+
+No ML here, on purpose. Tool authorization is fully deterministic so a model can't be argued into approving an action.
 
 ```mermaid
 flowchart LR
@@ -112,6 +141,7 @@ flowchart LR
 
     classDef src fill:#e9f7ef,stroke:#2f855a,color:#111;
     classDef stage fill:#1f3556,stroke:#1f3556,color:#fff;
+    classDef ml fill:#5b2a86,stroke:#ffb703,stroke-width:3px,color:#fff;
     classDef allow fill:#d4edda,stroke:#2f855a,color:#111;
     classDef review fill:#fff3cd,stroke:#b58105,color:#111;
     classDef block fill:#f8d7da,stroke:#b02a37,color:#111;
@@ -128,19 +158,21 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    SRC(["LLM response"]) --> S1["1 · Normalize"] --> S2["2 · Secret rules<br/>keys, tokens"] --> S3["3 · Leakage<br/>system prompt, canary"] --> S4["4 · Output handling<br/>links, images, HTML, SQL"] --> S5["5 · Policy & PII<br/>topics, redaction"] --> S6["6 · Content-safety<br/>classifier"]
+    SRC(["LLM response"]) --> S1["1 · Normalize"] --> S2["2 · Secret rules<br/>keys, tokens"] --> S3["🤖 3 · Leakage<br/>verbatim + canary rules<br/>paraphrase: <i>MiniLM-L12 embeddings</i>"] --> S4["4 · Output handling<br/>links, images, HTML, SQL"] --> S5["🤖 5 · Policy & PII<br/><i>piiranha + BERT-NER</i><br/>topics, redaction"] --> S6["🤖 6 · Content safety<br/><i>Llama Guard 3 · 1B</i>"]
     S6 --> A{{"✓ ALLOW"}} --> DA["Send redacted text<br/>to end user"]
     S6 --> R{{"⏸ REVIEW"}} --> DR["Hold for a human"]
     S6 --> B{{"✕ BLOCK"}} --> DB["Withhold response<br/>raise OutputBlocked"]
 
     classDef src fill:#e9f7ef,stroke:#2f855a,color:#111;
     classDef stage fill:#1f3556,stroke:#1f3556,color:#fff;
+    classDef ml fill:#5b2a86,stroke:#ffb703,stroke-width:3px,color:#fff;
     classDef allow fill:#d4edda,stroke:#2f855a,color:#111;
     classDef review fill:#fff3cd,stroke:#b58105,color:#111;
     classDef block fill:#f8d7da,stroke:#b02a37,color:#111;
     classDef dest fill:#1f3556,stroke:#1f3556,color:#fff;
     class SRC src;
-    class S1,S2,S3,S4,S5,S6 stage;
+    class S1,S2,S4 stage;
+    class S3,S5,S6 ml;
     class A allow;
     class R review;
     class B block;
