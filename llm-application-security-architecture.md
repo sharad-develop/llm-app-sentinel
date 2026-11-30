@@ -76,7 +76,7 @@ flowchart LR
 
 Each gate is a short pipeline. Content passes through every numbered stage in order, and any stage can stop it. Every gate ends in the same three verdicts.
 
-**Legend:** navy stages are deterministic code and rules. Purple stages marked 🤖 run a local ML model (see [MODELS.md](MODELS.md)). If a model can't load, its stage returns `review`, never `allow`.
+**Legend:** navy stages are deterministic code and rules. Purple stages marked 🤖 run a local optional ML model (see [MODELS.md](MODELS.md)). 
 
 ### Gate 1 · `check_input()`: user prompt → LLM
 
