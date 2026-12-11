@@ -27,8 +27,7 @@ pip-audit --strict
 - `sentinel/pipeline/`: one module per stage (normalization, rules, classifier, policy, pii,
   context_guard, leakage, semantic_leak, output_handling, sql_guard, tool_guard, secret_scan, safety,
   model_loading, model_pin).
-- `sentinel/rules/*.yaml`: **the rule packs actually loaded at runtime** (shipped as package data).
-  The top-level `rules/` directory is a stale copy that has diverged; edit `sentinel/rules/`.
+- `sentinel/rules/*.yaml`: the rule packs loaded at runtime (shipped as package data).
 - `sentinel/config.py`: all settings, env prefix `SENTINEL_`. New tunables go here, not as literals.
 - `policies/*.yaml`: per-application policies selected by `application_id`.
 - `scripts/calibrate.py` + `scripts/data/*.yaml`: threshold calibration cases.
